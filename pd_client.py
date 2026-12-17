@@ -93,7 +93,7 @@ def get(client: httpx.Client, path: str, params: dict | None = None, _sleep=time
         if resp.status_code == 429:
             if attempt < MAX_RETRIES:
                 # PagerDuty tells us how many seconds to wait. We listen to it.
-                wait = int(resp.headers.get("ratelimit-reset", 2**attempt))
+                wait = _seconds(resp.headers.get("ratelimit-reset"), default=2**attempt)
                 _sleep(min(max(wait, 1), MAX_WAIT_SECONDS))
                 continue
             raise PagerDutyError("PagerDuty is rate-limiting us (too many requests). Wait a minute and try again.")
@@ -108,6 +108,17 @@ def get(client: httpx.Client, path: str, params: dict | None = None, _sleep=time
 
     # We should never get here, but if we do, say something sensible.
     raise PagerDutyError("PagerDuty did not answer after several tries.")
+
+
+def _seconds(text, default: float) -> float:
+    """Turn the "wait this long" header into a number. If it is missing or odd, use the default.
+
+    Before, a strange value (like "abc") would crash us right when PagerDuty was busy.
+    """
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return float(default)
 
 
 def _check(resp: httpx.Response, path: str) -> dict:
@@ -150,13 +161,28 @@ def paginate(client: httpx.Client, path: str, key: str, params: dict | None = No
     """
     params = dict(params or {})   # make a copy so we never change the caller's list of settings
     items: list = []              # where we collect everything we get
+    seen_ids: set = set()         # IDs we already have (see the note below about repeats)
     offset = 0                    # "start counting from here" (0 = the very first item)
     while True:
         # Ask for the next page: how many to get (limit) and where to start (offset).
         page_params = {**params, "limit": min(PAGE_SIZE, max_items), "offset": offset}
         data = get(client, path, page_params)
         batch = data.get(key, [])  # the items on this page
-        items.extend(batch)        # add them to our collection
+        # Offset paging has a catch: if something is added or removed while we are
+        # turning pages, an item can show up twice. So we skip any ID we already have.
+        added = 0
+        for item in batch:
+            ident = item.get("id") if isinstance(item, dict) else None
+            if ident is not None:
+                if ident in seen_ids:
+                    continue
+                seen_ids.add(ident)
+            items.append(item)
+            added += 1
+        if batch and added == 0:
+            # A whole page of things we already have means something odd is going on.
+            # Stop here instead of looping forever, and say the list may be incomplete.
+            return items[:max_items], True
 
         if len(items) >= max_items:
             # We have as many as we want. Did PagerDuty still have more waiting?

@@ -23,8 +23,13 @@ RULES I FOLLOWED (these are explained as "tradeoffs" in the README)
        Our tools accept either one, and always show both.
 """
 
+import functools
+import inspect
 import logging
 import re
+import sys
+import time
+from datetime import datetime, timezone
 
 from mcp.server.mcpserver import MCPServer
 
@@ -52,6 +57,68 @@ def get_client():
     if _client is None:
         _client = pd_client.make_client()
     return _client
+
+
+# ---------------------------------------------------------------------------
+# A "diary" of every tool call: which tool, what was asked, how long it took,
+# and whether it worked. In production this is how you notice problems.
+# It writes to stderr, because MCP uses stdout for the AI conversation.
+# We never write the token here (it is not an input of any tool).
+# ---------------------------------------------------------------------------
+_log = logging.getLogger("pd_tools")
+_log.setLevel(logging.INFO)
+_log.propagate = False
+if not _log.handlers:
+    _handler = logging.StreamHandler(sys.stderr)
+    _handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    _log.addHandler(_handler)
+
+
+def _logged(fn):
+    """Wrap a tool so every call writes one line to the diary. The tool itself is unchanged."""
+    @functools.wraps(fn)  # keeps the name, docstring and inputs, so the AI sees the same tool
+    def wrapper(*args, **kwargs):
+        started = time.monotonic()
+        result = fn(*args, **kwargs)
+        outcome = "error" if isinstance(result, dict) and "error" in result else "ok"
+        asked = inspect.signature(fn).bind_partial(*args, **kwargs).arguments
+        shown = ", ".join(f"{k}={str(v)[:60]!r}" for k, v in asked.items())
+        _log.info("tool=%s outcome=%s seconds=%.2f inputs=[%s]", fn.__name__, outcome,
+                  time.monotonic() - started, shown)
+        return result
+    return wrapper
+
+
+# Remember each person for a minute, so asking again does not call PagerDuty again.
+_USER_CACHE_SECONDS = 60
+# Ask PagerDuty to include these with each person, in the same request.
+_USER_EXTRAS = ["contact_methods", "notification_rules"]
+_user_cache: dict = {}
+
+
+def _get_user(user_id: str) -> dict:
+    """Get one person with their contact methods. Re-use the answer for 60 seconds."""
+    now = time.monotonic()
+    hit = _user_cache.get(user_id)
+    if hit and now - hit[0] < _USER_CACHE_SECONDS:
+        return hit[1]
+    user = pd_client.get(get_client(), f"/users/{user_id}", {"include[]": _USER_EXTRAS})["user"]
+    _user_cache[user_id] = (now, user)
+    return user
+
+
+def _parse_time(text: str) -> str:
+    """Turn a date and time like 2026-12-25T10:00:00Z into the form PagerDuty wants (UTC).
+
+    No time zone given? We treat it as UTC, and say so in the tool description.
+    """
+    try:
+        moment = datetime.fromisoformat(text.strip())
+    except ValueError:
+        raise PagerDutyError("at_time must be a date and time like 2026-12-25T10:00:00Z.") from None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 # PagerDuty ID codes look like "PAH6793": the letter P, then 5 to 7 letters or numbers.
@@ -129,6 +196,40 @@ def _describe_policy(policy_ref: dict) -> dict:
     return out
 
 
+def _kind(method: dict) -> str:
+    """'phone_contact_method' becomes 'phone'. Also works for the '..._reference' form."""
+    return (method.get("type") or "").replace("_reference", "").replace("_contact_method", "")
+
+
+def _reach_info(user: dict) -> dict:
+    """Everything about HOW to reach a person.
+
+    - phone / sms: only the numbers that are switched ON (a switched-off number cannot reach them).
+    - disabled_contact_methods: the ones that exist but are switched off, so nobody relies on them.
+    - how_they_want_to_be_notified: their own notification rules. For each urgency
+      (high / low) it lists the steps in order: after how many minutes, by which method.
+      "working: false" means that step uses a switched-off method.
+    """
+    methods = user.get("contact_methods", [])
+    usable = [m for m in methods if m.get("enabled", True)]
+    plan: dict = {"high": [], "low": []}
+    rules = sorted(user.get("notification_rules", []), key=lambda r: r.get("start_delay_in_minutes") or 0)
+    for rule in rules:
+        method = rule.get("contact_method") or {}
+        plan.setdefault(rule.get("urgency"), []).append({
+            "after_minutes": rule.get("start_delay_in_minutes", 0),
+            "via": _kind(method),
+            "label": method.get("label"),
+            "working": method.get("enabled", True),
+        })
+    return {
+        "phone": [_contact_text(m) for m in usable if m["type"] == "phone_contact_method"],
+        "sms": [_contact_text(m) for m in usable if m["type"] == "sms_contact_method"],
+        "disabled_contact_methods": [f"{_kind(m)} ({m.get('label')})" for m in methods if not m.get("enabled", True)],
+        "how_they_want_to_be_notified": {"high_urgency": plan["high"], "low_urgency": plan["low"]},
+    }
+
+
 def _contact_text(method: dict) -> str:
     """Turn one contact method into easy text, like '+1 4155550009' or an email address."""
     address = method.get("address", "")
@@ -140,6 +241,7 @@ def _contact_text(method: dict) -> str:
 # TOOL 0 (a helper for the AI): find services
 # ===========================================================================
 @mcp.tool()
+@_logged
 def find_services(query: str = "") -> dict:
     """Search PagerDuty services by name and return their IDs.
 
@@ -164,26 +266,37 @@ def find_services(query: str = "") -> dict:
 # TOOL 1: who is on call for a service?
 # ===========================================================================
 @mcp.tool()
-def get_oncall(service: str) -> dict:
-    """Return who is on call RIGHT NOW for a service, with contact details.
+@_logged
+def get_oncall(service: str, at_time: str = "") -> dict:
+    """Return who is on call for a service (now, or at a chosen time), with contact details.
 
     Input: a service name (e.g. "Widget Pro Beta") or a service ID (e.g. "PG6HW8H").
     Output: the people on call grouped by escalation level. Level 1 is paged
     first; level 2 is paged if level 1 does not respond, and so on.
-    Each person has first/last name and email / phone / SMS contact methods.
+    Each person has first/last name and email / phone / SMS contact methods
+    (only ones that are switched on; switched-off ones are listed separately) and
+    how they want to be notified: their own rules, by high and low urgency.
     The answer also describes the service's escalation policy: who is paged at
     each level and how many minutes pass before it moves to the next level.
     If nobody is on call, the answer says so explicitly (it is not an error).
+    Optional at_time: a date and time like 2026-12-25T10:00:00Z to see who is on
+    call then instead of now. No time zone means UTC. All times returned are UTC.
+    If the name matches several services, the answer lists them. Do NOT retry with
+    guesses: ask the user which one they mean, then call again with its ID.
     """
     try:
+        when = _parse_time(at_time) if at_time.strip() else ""
         svc = _resolve_service(service)
         policy = svc["escalation_policy"]  # a service gets paged through its escalation policy
 
-        # earliest=true means "only who is on call NOW", not people whose shifts start later.
-        entries, truncated = pd_client.paginate(
-            get_client(), "/oncalls", "oncalls",
-            {"escalation_policy_ids[]": policy["id"], "earliest": "true"}, max_items=100,
-        )
+        # No time given: earliest=true means "only who is on call NOW", not people whose shifts start later.
+        # A time given: ask for exactly that moment (since = until = the time).
+        if when:
+            oncall_params = {"escalation_policy_ids[]": policy["id"], "since": when, "until": when}
+        else:
+            oncall_params = {"escalation_policy_ids[]": policy["id"], "earliest": "true"}
+        entries, truncated = pd_client.paginate(get_client(), "/oncalls", "oncalls", oncall_params, max_items=100)
+        moment = f" at {when}" if when else " right now"
 
         # We put the escalation plan in the answer too, so it explains what happens
         # if the first person does not respond.
@@ -193,15 +306,14 @@ def get_oncall(service: str) -> dict:
         if not entries:
             # Nobody is on call. That is a normal answer, not an error, so we say it in words.
             return {**base, "on_call": [],
-                    "summary": f"Nobody is on call for {svc['name']} right now (the lookup worked; the schedule has no one on shift)."}
+                    "summary": f"Nobody is on call for {svc['name']}{moment} (the lookup worked; the schedule has no one on shift)."}
 
         # Look up each person's contact details ONCE, even if they appear twice in the list.
         people: dict[str, dict] = {}
         for entry in entries:
             uid = entry["user"]["id"]
             if uid not in people:
-                user = pd_client.get(get_client(), f"/users/{uid}", {"include[]": "contact_methods"})["user"]
-                people[uid] = user
+                people[uid] = _get_user(uid)
 
         on_call = []
         # Sort so level 1 comes first, then level 2, and so on.
@@ -209,24 +321,88 @@ def get_oncall(service: str) -> dict:
             user = people[entry["user"]["id"]]
             full_name = user.get("name", entry["user"]["summary"])
             first, _, last = full_name.partition(" ")  # split "Kyle Martinez" into "Kyle" and "Martinez"
-            methods = user.get("contact_methods", [])
             on_call.append({
                 "escalation_level": entry.get("escalation_level"),
                 "first_name": first,
                 "last_name": last,
                 "email": user.get("email"),
-                # Keep only the phone numbers / text-message numbers from their contact methods.
-                "phone": [_contact_text(m) for m in methods if m["type"] == "phone_contact_method"],
-                "sms": [_contact_text(m) for m in methods if m["type"] == "sms_contact_method"],
+                **_reach_info(user),  # phone, sms, disabled methods and their own notification rules
                 "shift_start": entry.get("start"),  # None means they are always on call (no shift times)
                 "shift_end": entry.get("end"),
             })
 
         return {**base, "on_call": on_call, "truncated": truncated,
-                "summary": f"{len(on_call)} on call for {svc['name']}; level 1 is paged first."}
+                "summary": f"{len(on_call)} on call for {svc['name']}{moment}; level 1 is paged first."}
 
     except PagerDutyError as exc:
         # Something went wrong. Return a short message the AI can read and act on.
+        return {"error": str(exc)}
+
+
+# ===========================================================================
+# TOOL: the escalation plan on its own (who is paged first, and who next)
+# ===========================================================================
+@mcp.tool()
+@_logged
+def get_escalation_policy(service: str) -> dict:
+    """Explain who gets paged for a service, level by level, without saying who is on shift.
+
+    Input: a service name or ID. Output: the service's escalation policy: at each
+    level who is paged (a person or a whole rota), how many minutes pass before the
+    next level, and how many times the whole chain repeats. Use get_oncall when you
+    need the actual people on shift and their contact details.
+    """
+    try:
+        svc = _resolve_service(service)
+        return {"service": {"id": svc["id"], "name": svc["name"]},
+                "escalation_policy": _describe_policy(svc["escalation_policy"]),
+                "summary": f"Escalation plan for {svc['name']}."}
+    except PagerDutyError as exc:
+        return {"error": str(exc)}
+
+
+# ===========================================================================
+# TOOL: look up a person and their contact methods
+# ===========================================================================
+@mcp.tool()
+@_logged
+def find_person(name: str) -> dict:
+    """Look up people by name or email and return how to contact them.
+
+    Input: part of a name or an email address (for example "kyle").
+    Output: up to 10 matching people with first/last name, email, role, time zone,
+    teams, their phone and SMS numbers (only ones switched on), any switched-off
+    methods, and how they want to be notified (their notification rules by high and
+    low urgency). If more than one person matches, all
+    are listed: do not guess which one is meant, ask the user.
+    """
+    try:
+        name = (name or "").strip()
+        if not name:
+            raise PagerDutyError("A name or email is required.")
+        users, truncated = pd_client.paginate(
+            get_client(), "/users", "users", {"query": name, "include[]": _USER_EXTRAS}, max_items=10)
+        if not users:
+            return {"people": [], "count": 0, "truncated": False,
+                    "summary": f"No one matches '{name}'. Try a shorter search."}
+        people = []
+        for user in users:
+            first, _, last = user.get("name", "").partition(" ")
+            people.append({
+                "id": user["id"],
+                "first_name": first,
+                "last_name": last,
+                "email": user.get("email"),
+                "role": user.get("role"),
+                "time_zone": user.get("time_zone"),
+                "teams": [t["summary"] for t in user.get("teams", [])],
+                **_reach_info(user),  # phone, sms, disabled methods and their own notification rules
+            })
+        return {"count": len(people), "truncated": truncated, "people": people,
+                "summary": f"{len(people)} person(s) match '{name}'"
+                           + (" (more exist, narrow the search)" if truncated else "")
+                           + ("; several match, so ask which one is meant." if len(people) > 1 else ".")}
+    except PagerDutyError as exc:
         return {"error": str(exc)}
 
 
@@ -250,6 +426,7 @@ def _incident_row(i: dict) -> dict:
 
 
 @mcp.tool()
+@_logged
 def list_open_incidents(service: str = "", urgency: str = "", limit: int = 25) -> dict:
     """List incidents that are still open (status 'triggered' or 'acknowledged').
 
@@ -260,6 +437,8 @@ def list_open_incidents(service: str = "", urgency: str = "", limit: int = 25) -
     Each incident shows who it is assigned to and who has acknowledged it, so
     you can tell whether anyone is already working on it. If there are none,
     the answer says "no open incidents" (that is a normal result, not an error).
+    If the service name matches several services, the answer lists them. Do NOT
+    retry with guesses: ask the user which one they mean, then use its ID.
     """
     try:
         # Keep the limit between 1 and 100, so we never ask for something silly.
@@ -320,6 +499,7 @@ def _safe(label: str, fn):
 
 
 @mcp.tool()
+@_logged
 def get_incident_context(incident_id: str) -> dict:
     """Get what an engineer needs to START investigating one incident.
 

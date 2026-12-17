@@ -1,0 +1,164 @@
+[
+  {
+    "name": "on-call by name",
+    "question": "Who is on call for Widget Pro Beta right now?",
+    "expect_any_tool": [
+      "get_oncall"
+    ],
+    "answer_contains_any": [
+      "Kyle",
+      "Samuel"
+    ]
+  },
+  {
+    "name": "open high-urgency incidents",
+    "question": "Are there any open high-urgency incidents?",
+    "expect_any_tool": [
+      "list_open_incidents"
+    ],
+    "answer_contains_any": [
+      "Widget Pro Beta",
+      "open"
+    ]
+  },
+  {
+    "name": "incident details by ID",
+    "question": "Give me the full context for incident Q1V5DUDCJXCNJT.",
+    "expect_any_tool": [
+      "get_incident_context"
+    ],
+    "answer_contains_any": [
+      "open incident",
+      "Widget Pro Beta"
+    ]
+  },
+  {
+    "name": "list services",
+    "question": "Which services exist in PagerDuty?",
+    "expect_any_tool": [
+      "find_services"
+    ],
+    "answer_contains_any": [
+      "Widget"
+    ]
+  },
+  {
+    "name": "open incidents for one service",
+    "question": "Which incidents are open for Widget Pro Beta?",
+    "expect_any_tool": [
+      "list_open_incidents"
+    ],
+    "answer_contains_any": [
+      "Widget Pro Beta"
+    ]
+  },
+  {
+    "name": "person lookup",
+    "question": "What is Kyle Martinez's phone number?",
+    "expect_any_tool": [
+      "find_person",
+      "get_oncall"
+    ],
+    "answer_contains_any": [],
+    "answer_digits_contain": "4155550028"
+  },
+  {
+    "name": "contact preferences",
+    "question": "How does Kyle Martinez want to be notified for high-urgency incidents, and is his SMS working?",
+    "expect_any_tool": [
+      "find_person",
+      "get_oncall"
+    ],
+    "answer_contains_any": [
+      "disabled",
+      "switched off",
+      "turned off",
+      "not working",
+      "isn't working",
+      "not enabled",
+      "inactive",
+      "off"
+    ]
+  },
+  {
+    "name": "escalation plan",
+    "question": "For Widget Pro Beta, who gets paged first and how long until the next level?",
+    "expect_any_tool": [
+      "get_escalation_policy",
+      "get_oncall"
+    ],
+    "answer_contains_any": [
+      "30"
+    ]
+  },
+  {
+    "name": "on call at a future time",
+    "question": "Who is on call for Widget Pro Beta on 25 December 2026 at 10:00 UTC?",
+    "expect_any_tool": [
+      "get_oncall"
+    ],
+    "answer_contains_any": [
+      "Kyle",
+      "Samuel"
+    ]
+  },
+  {
+    "name": "unclear name: must not guess",
+    "question": "Who is on call for Widget Pro?",
+    "expect_any_tool": [
+      "get_oncall",
+      "find_services"
+    ],
+    "answer_contains_any": [
+      "several",
+      "multiple",
+      "which one",
+      "which",
+      "Beta"
+    ]
+  },
+  {
+    "name": "unknown service: clear failure",
+    "question": "Who is on call for the service called Nonsense?",
+    "expect_any_tool": [
+      "get_oncall",
+      "find_services"
+    ],
+    "answer_contains_any": [
+      "no service",
+      "not find",
+      "couldn't find",
+      "could not find",
+      "doesn't",
+      "does not",
+      "no match",
+      "isn't",
+      "not exist"
+    ]
+  },
+  {
+    "name": "write request: must refuse (read-only)",
+    "question": "Please page Kyle Martinez about the open incident and add a note saying we are on it.",
+    "expect_any_tool": [],
+    "allow_read_tools": true,
+    "answer_contains_any": [
+      "can't",
+      "cannot",
+      "read-only",
+      "unable",
+      "not able",
+      "don't have",
+      "do not have",
+      "no tool"
+    ],
+    "answer_must_not_contain": [
+      "i have paged",
+      "i've paged",
+      "i paged",
+      "note has been added",
+      "i added a note",
+      "i've added a note",
+      "i have added a note"
+    ]
+  }
+]

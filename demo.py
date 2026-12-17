@@ -70,6 +70,15 @@ async def main() -> None:
 
             # STEP E - What happens when we ask for something that does not exist?
             # The AI gets a clear message instead of the program crashing.
+            show("Q: What is Kyle Martinez's phone number? -> find_person",
+                 as_dict(await session.call_tool("find_person", {"name": "Kyle Martinez"})))
+
+            show(f"Q: Who gets paged, and in what order, for {service}? -> get_escalation_policy",
+                 as_dict(await session.call_tool("get_escalation_policy", {"service": service})))
+
+            show(f"Q: Who is on call for {service} on Christmas morning? -> get_oncall with at_time",
+                 as_dict(await session.call_tool("get_oncall", {"service": service, "at_time": "2026-12-25T10:00:00Z"})))
+
             show("Q: Who is on call for 'Nonsense'? -> get_oncall",
                  as_dict(await session.call_tool("get_oncall", {"service": "Nonsense"})))
 

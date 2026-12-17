@@ -52,6 +52,7 @@ def use_fake(monkeypatch):
     def _use(routes):
         client, seen = fake_pagerduty(routes)
         monkeypatch.setattr(server, "_client", client)
+        monkeypatch.setattr(server, "_user_cache", {})  # forget remembered people, so tests do not affect each other
         return seen
     return _use
 
@@ -247,7 +248,8 @@ def test_bad_urgency_is_rejected_with_a_hint(use_fake):
 
 def test_limit_is_clamped_and_truncation_is_reported(use_fake):
     # We ask for 5000, which is too many. It should be reduced to 100, and we should be told there is more.
-    seen = use_fake({"/incidents": (200, {"incidents": [INCIDENT] * 100, "more": True})})
+    many = [{**INCIDENT, "id": f"PINC{n:03}"} for n in range(100)]  # 100 different incidents (IDs are unique)
+    seen = use_fake({"/incidents": (200, {"incidents": many, "more": True})})
     result = server.list_open_incidents(limit=5000)
     assert seen[0].url.params["limit"] == "100"   # reduced to the most PagerDuty allows
     assert result["truncated"] is True and "narrow" in result["summary"]
@@ -306,3 +308,193 @@ def test_unknown_incident_returns_error(use_fake):
 def test_blank_incident_id_is_refused(use_fake):
     use_fake({})
     assert "required" in server.get_incident_context("  ")["error"]
+
+
+# ======================================================= new: client extras ===
+def test_paginate_skips_items_it_already_has():
+    # Page 2 repeats item "b" (this can happen when data changes between pages). We keep it only once.
+    pages = iter([
+        {"things": [{"id": "a"}, {"id": "b"}], "more": True},
+        {"things": [{"id": "b"}, {"id": "c"}], "more": False},
+    ])
+    client = pd_client.make_client(token="t", transport=httpx.MockTransport(
+        lambda req: httpx.Response(200, json=next(pages))))
+    items, truncated = pd_client.paginate(client, "/things", "things")
+    assert [i["id"] for i in items] == ["a", "b", "c"]
+    assert truncated is False
+
+
+def test_paginate_stops_instead_of_looping_forever_on_repeats():
+    # A broken server keeps sending the same page and "more: true". We must stop, and say the list may be incomplete.
+    client = pd_client.make_client(token="t", transport=httpx.MockTransport(
+        lambda req: httpx.Response(200, json={"things": [{"id": "a"}], "more": True})))
+    items, truncated = pd_client.paginate(client, "/things", "things")
+    assert [i["id"] for i in items] == ["a"] and truncated is True
+
+
+def test_strange_rate_limit_header_does_not_crash():
+    # The "wait" header says "soon" instead of a number. We should still retry, not crash.
+    answers = iter([httpx.Response(429, headers={"ratelimit-reset": "soon"}), httpx.Response(200, json={"ok": 3})])
+    client = pd_client.make_client(token="t", transport=httpx.MockTransport(lambda req: next(answers)))
+    assert pd_client.get(client, "/x", _sleep=NO_WAIT) == {"ok": 3}
+
+
+# ============================================================ new: on-call time ==
+def test_oncall_at_a_chosen_time_asks_for_that_moment(use_fake):
+    seen = use_fake(oncall_routes([{"user": {"id": "PUSR001", "summary": "Ada"}, "escalation_level": 1}]))
+    result = server.get_oncall("Payments", at_time="2026-12-25T10:00:00Z")
+    params = next(r for r in seen if r.url.path == "/oncalls").url.params
+    assert params["since"] == "2026-12-25T10:00:00Z" and params["until"] == "2026-12-25T10:00:00Z"
+    assert "earliest" not in params                      # "now" mode is not used when a time is given
+    assert "at 2026-12-25T10:00:00Z" in result["summary"]
+
+
+def test_oncall_time_with_a_time_zone_is_converted_to_utc(use_fake):
+    seen = use_fake(oncall_routes([]))
+    server.get_oncall("Payments", at_time="2026-12-25T10:00:00+01:00")   # 10:00 in UTC+1 is 09:00 UTC
+    params = next(r for r in seen if r.url.path == "/oncalls").url.params
+    assert params["since"] == "2026-12-25T09:00:00Z"
+
+
+def test_oncall_time_without_a_time_zone_means_utc(use_fake):
+    seen = use_fake(oncall_routes([]))
+    server.get_oncall("Payments", at_time="2026-12-25T10:00:00")
+    assert next(r for r in seen if r.url.path == "/oncalls").url.params["since"] == "2026-12-25T10:00:00Z"
+
+
+def test_oncall_bad_time_gives_a_hint(use_fake):
+    use_fake(oncall_routes([]))
+    assert "like 2026-12-25T10:00:00Z" in server.get_oncall("Payments", at_time="next tuesday")["error"]
+
+
+def test_same_person_is_only_fetched_once_within_a_minute(use_fake):
+    seen = use_fake(oncall_routes([{"user": {"id": "PUSR001", "summary": "Ada"}, "escalation_level": 1}]))
+    server.get_oncall("Payments")
+    server.get_oncall("Payments")
+    assert sum(r.url.path == "/users/PUSR001" for r in seen) == 1   # second answer used the remembered person
+
+
+# ========================================================== new: find_person ==
+USER_ADA = {"id": "PUSR001", "name": "Ada Lovelace", "email": "ada@example.com", "role": "user",
+            "time_zone": "Europe/London", "teams": [{"summary": "Payments Team"}],
+            "contact_methods": [
+                {"type": "email_contact_method", "address": "ada@example.com"},
+                {"type": "phone_contact_method", "address": "4155550001", "country_code": 1},
+                {"type": "sms_contact_method", "address": "4155550001", "country_code": 1}]}
+
+
+def test_find_person_returns_contact_methods(use_fake):
+    seen = use_fake({"/users": (200, {"users": [USER_ADA], "more": False})})
+    result = server.find_person("ada")
+    person = result["people"][0]
+    assert (person["first_name"], person["last_name"], person["email"]) == ("Ada", "Lovelace", "ada@example.com")
+    assert person["phone"] == ["+1 4155550001"] and person["sms"] == ["+1 4155550001"]
+    assert person["teams"] == ["Payments Team"] and person["time_zone"] == "Europe/London"
+    assert seen[0].url.params["query"] == "ada" and seen[0].url.params.get_list("include[]") == ["contact_methods", "notification_rules"]
+
+
+def test_find_person_with_several_matches_tells_the_ai_to_ask(use_fake):
+    other = {**USER_ADA, "id": "PUSR009", "name": "Ada King"}
+    use_fake({"/users": (200, {"users": [USER_ADA, other], "more": False})})
+    result = server.find_person("ada")
+    assert result["count"] == 2 and "ask which one" in result["summary"]
+
+
+def test_find_person_nobody_found_is_a_normal_answer(use_fake):
+    use_fake({"/users": (200, {"users": [], "more": False})})
+    result = server.find_person("zzz")
+    assert "error" not in result and result["people"] == [] and "No one matches" in result["summary"]
+
+
+def test_find_person_blank_name_is_refused(use_fake):
+    use_fake({})
+    assert "required" in server.find_person("   ")["error"]
+
+
+# ================================================== new: get_escalation_policy ==
+def test_escalation_policy_tool_explains_the_levels(use_fake):
+    routes = {"/services": (200, {"services": [SERVICE], "more": False}),
+              "/escalation_policies/PEP0001": (200, {"escalation_policy": {"num_loops": 1, "escalation_rules": [
+                  {"escalation_delay_in_minutes": 15, "targets": [{"type": "user_reference", "summary": "Ada Lovelace"}]}]}})}
+    use_fake(routes)
+    result = server.get_escalation_policy("Payments")
+    assert result["service"]["name"] == "Payments"
+    assert result["escalation_policy"]["levels"][0]["minutes_before_next_level"] == 15
+
+
+def test_escalation_policy_tool_does_not_guess_between_services(use_fake):
+    other = {**SERVICE, "id": "PSVC002", "name": "Payments Sandbox"}
+    use_fake({"/services": (200, {"services": [SERVICE | {"name": "Payments EU"}, other], "more": False})})
+    assert "matches several services" in server.get_escalation_policy("Payments")["error"]
+
+
+# ====================================================== new: diary and schema ==
+def test_every_tool_call_is_written_to_the_diary(use_fake, monkeypatch):
+    lines = []
+    monkeypatch.setattr(server._log, "info", lambda fmt, *args: lines.append(fmt % args))
+    use_fake({"/incidents": (200, {"incidents": [], "more": False})})
+    server.list_open_incidents(urgency="high")
+    assert "tool=list_open_incidents outcome=ok" in lines[0] and "urgency='high'" in lines[0]
+    assert "test-token" not in lines[0]          # the token must never appear in the diary
+
+
+def test_the_ai_still_sees_each_tool_with_its_inputs():
+    # The diary wrapper must not hide a tool's name or inputs from the AI.
+    import asyncio
+    tools = {t.name: t for t in asyncio.run(server.mcp.list_tools())}
+    assert set(tools) == {"find_services", "get_oncall", "get_escalation_policy", "find_person",
+                          "list_open_incidents", "get_incident_context"}
+    assert "at_time" in tools["get_oncall"].input_schema["properties"]
+    assert "name" in tools["find_person"].input_schema["properties"]
+
+
+# ============================================= new: contact preferences ======
+# A person with three contact methods (the text-message one is switched OFF) and their own notification rules.
+USER_KYLE = {"id": "PUSR005", "name": "Kyle Martinez", "email": "kyle@example.com", "role": "limited_user",
+             "time_zone": "America/Los_Angeles", "teams": [],
+             "contact_methods": [
+                 {"type": "email_contact_method", "label": "Default", "address": "kyle@example.com", "enabled": True},
+                 {"type": "phone_contact_method", "label": "Work", "address": "4155550028", "country_code": 1, "enabled": True},
+                 {"type": "sms_contact_method", "label": "Mobile", "address": "4155550028", "country_code": 1, "enabled": False}],
+             "notification_rules": [
+                 # Listed out of order on purpose: the 10-minute step comes first here.
+                 {"urgency": "high", "start_delay_in_minutes": 10, "contact_method": {"type": "phone_contact_method_reference", "label": "Work", "enabled": True}},
+                 {"urgency": "high", "start_delay_in_minutes": 0, "contact_method": {"type": "email_contact_method_reference", "label": "Default", "enabled": True}},
+                 {"urgency": "high", "start_delay_in_minutes": 20, "contact_method": {"type": "sms_contact_method_reference", "label": "Mobile", "enabled": False}},
+                 {"urgency": "low", "start_delay_in_minutes": 0, "contact_method": {"type": "email_contact_method_reference", "label": "Default", "enabled": True}}]}
+
+
+def test_find_person_shows_how_they_want_to_be_notified(use_fake):
+    use_fake({"/users": (200, {"users": [USER_KYLE], "more": False})})
+    plan = server.find_person("kyle")["people"][0]["how_they_want_to_be_notified"]
+    # Steps are in time order, by urgency, with the method type and label.
+    assert [(s["after_minutes"], s["via"], s["label"]) for s in plan["high_urgency"]] == [
+        (0, "email", "Default"), (10, "phone", "Work"), (20, "sms", "Mobile")]
+    assert [(s["after_minutes"], s["via"]) for s in plan["low_urgency"]] == [(0, "email")]
+
+
+def test_a_switched_off_method_is_not_offered_as_a_way_to_reach_them(use_fake):
+    use_fake({"/users": (200, {"users": [USER_KYLE], "more": False})})
+    person = server.find_person("kyle")["people"][0]
+    assert person["phone"] == ["+1 4155550028"]            # the working phone is offered
+    assert person["sms"] == []                              # the switched-off SMS is not
+    assert person["disabled_contact_methods"] == ["sms (Mobile)"]   # but we say it exists and is off
+    last_step = person["how_they_want_to_be_notified"]["high_urgency"][-1]
+    assert last_step["via"] == "sms" and last_step["working"] is False   # and the rule that uses it is flagged
+
+
+def test_oncall_includes_contact_preferences_too(use_fake):
+    routes = oncall_routes([{"user": {"id": "PUSR005", "summary": "Kyle Martinez"}, "escalation_level": 1}])
+    routes["/users/PUSR005"] = (200, {"user": USER_KYLE})
+    seen = use_fake(routes)
+    person = server.get_oncall("Payments")["on_call"][0]
+    assert person["sms"] == [] and person["disabled_contact_methods"] == ["sms (Mobile)"]
+    assert person["how_they_want_to_be_notified"]["high_urgency"][0]["via"] == "email"
+    user_request = next(r for r in seen if r.url.path == "/users/PUSR005")
+    assert user_request.url.params.get_list("include[]") == ["contact_methods", "notification_rules"]   # one request, both extras
+
+
+def test_person_with_no_rules_gets_empty_lists_not_a_crash(use_fake):
+    use_fake({"/users": (200, {"users": [USER_ADA], "more": False})})   # Ada has no notification_rules in the fake
+    plan = server.find_person("ada")["people"][0]["how_they_want_to_be_notified"]
+    assert plan == {"high_urgency": [], "low_urgency": []}
